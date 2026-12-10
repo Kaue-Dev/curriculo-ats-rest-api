@@ -1,494 +1,193 @@
-import { extractTextFromFile, evaluateResume, evaluateResumeFree } from '../services/resumeService.js';
-import { getOrCreateSessionId, isAdminRequest } from '../auth/session.js';
-import { consumeCredit, getCreditsBalance, grantCredits, resetCredits } from '../billing/credits.js';
-import { getPrisma } from '../db/prisma.js';
-import {
-  createCheckoutPreference,
-  fetchPayment,
-  verifyMercadoPagoWebhookSignature,
-} from '../payments/mercadopago.js';
-
-export async function resumeRoutes(fastify) {
-  const DATA_RETENTION_DAYS = Number(process.env.DATA_RETENTION_DAYS || 1);
-
-  function buildResponse({
-    evaluation,
-    analysis,
-    isUnlocked,
-    lockedSectionsCount,
-    lockedTipsCount,
-    creditsBalance,
-  }) {
-    const base = {
-      success: true,
-      analysis: analysis
-        ? {
-            id: analysis.id,
-            filename: analysis.filename,
-            createdAt: analysis.createdAt,
-          }
-        : null,
-      premium: {
-        unlocked: isUnlocked,
-        lockedSectionsCount,
-        lockedTipsCount,
-      },
-      credits: {
-        balance: creditsBalance,
-      },
-    };
-
-    if (isUnlocked) return { ...base, evaluation };
-
-    const sections = Array.isArray(evaluation?.sections) ? evaluation.sections : [];
-    const lockedSections = Array.isArray(evaluation?.lockedSections)
-      ? evaluation.lockedSections
-      : sections.slice(2);
-    const lockedTips = lockedSections.reduce((sum, section) => {
-      const tipCount =
-        typeof section?.tipCount === 'number'
-          ? section.tipCount
-          : Array.isArray(section?.tips)
-            ? section.tips.length
-            : 0;
-      return sum + tipCount;
-    }, 0);
-    return {
-      ...base,
-      evaluation: {
-        ...evaluation,
-        sections: sections.slice(0, 2),
-      },
-      premium: {
-        ...base.premium,
-        lockedTipsCount: lockedTips,
-      },
-    };
-  }
-
-  fastify.post('/resume/evaluate', async (request, reply) => {
-    const isProd = process.env.NODE_ENV === 'production';
-    const isAdmin = isAdminRequest(request);
-    const { sessionId } = await getOrCreateSessionId(request, reply);
-    let file = null;
-
-    try {
-      file = await request.file();
-    } catch {
-      return reply.status(400).send({ error: 'Envie um arquivo via multipart/form-data.' });
-    }
-
-    if (!file) {
-      return reply.status(400).send({ error: 'Arquivo de currículo é obrigatório.' });
-    }
-
-    try {
-      request.log.info(
-        {
-          filename: file.filename,
-          mimetype: file.mimetype,
-        },
-        'Processando currículo'
-      );
-
-      const text = await extractTextFromFile(file);
-
-      if (!text || !text.trim()) {
-        return reply.status(400).send({
-          error: 'Não foi possível extrair texto do arquivo enviado. Verifique se o PDF/DOCX não está protegido ou somente-imagem.'
-        });
-      }
-
-      request.log.info({ extractedChars: text.length }, 'Texto extraído do currículo');
-
-      const creditsBalanceBefore = isAdmin ? 999999 : await getCreditsBalance(sessionId);
-      const evaluation =
-        isAdmin || creditsBalanceBefore > 0 ? await evaluateResume(text) : await evaluateResumeFree(text);
-
-      const prisma = getPrisma();
-      const analysis = await prisma.analysis.create({
-        data: {
-          sessionId,
-          filename: file.filename || null,
-          model: process.env.GEMINI_MODEL || null,
-          resumeText: text,
-          evaluation,
-        },
-      });
-
-      let creditsBalance = creditsBalanceBefore;
-      let isUnlocked = isAdmin;
-
-      if (!isAdmin && creditsBalance > 0) {
-        await consumeCredit(sessionId, analysis.id, 'analysis');
-        creditsBalance -= 1;
-        isUnlocked = true;
-      }
-
-      const sections = Array.isArray(evaluation?.sections) ? evaluation.sections : [];
-      const lockedSectionsCount = isUnlocked
-        ? 0
-        : Array.isArray(evaluation?.lockedSections)
-          ? evaluation.lockedSections.length
-          : Math.max(0, sections.length - 2);
-      const lockedTipsCount = isUnlocked
-        ? 0
-        : Array.isArray(evaluation?.lockedSections)
-          ? evaluation.lockedSections.reduce((sum, section) => sum + (section?.tipCount || 0), 0)
-          : sections.slice(2).reduce((sum, section) => sum + (section?.tips?.length || 0), 0);
-
-      if (Number.isFinite(DATA_RETENTION_DAYS) && DATA_RETENTION_DAYS > 0) {
-        const cutoff = new Date(Date.now() - DATA_RETENTION_DAYS * 24 * 60 * 60 * 1000);
-        await prisma.analysis.deleteMany({
-          where: {
-            sessionId,
-            createdAt: { lt: cutoff },
-          },
-        });
-      }
-
-      return reply.send(
-        buildResponse({
-          evaluation,
-          analysis,
-          isUnlocked,
-          lockedSectionsCount,
-          lockedTipsCount,
-          creditsBalance,
-        })
-      );
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err || '');
-      const status =
-        err && typeof err === 'object' && 'status' in err && typeof err.status === 'number'
-          ? err.status
-          : undefined;
-
-      const retryAfterSeconds = (() => {
-        const match = message.match(/Please retry in ([0-9.]+)s/i);
-        if (!match) return null;
-        const seconds = Number(match[1]);
-        if (!Number.isFinite(seconds) || seconds <= 0) return null;
-        return Math.ceil(seconds);
-      })();
-      request.log.error({ err }, 'Erro ao processar currículo');
-
-      if (message.includes('GEMINI_API_KEY')) {
-        return reply.status(503).send({ error: message });
-      }
-
-      if (message.toLowerCase().includes('timeout')) {
-        return reply.status(504).send({ error: message });
-      }
-
-      if (status === 429 || message.includes('[429') || message.includes('429 Too Many Requests')) {
-        if (retryAfterSeconds) reply.header('Retry-After', String(retryAfterSeconds));
-        return reply.status(429).send({
-          error: 'Limite de uso (quota) excedido na API do Gemini. Tente novamente mais tarde.',
-          ...(isProd ? {} : { details: message }),
-          reqId: request.id,
-        });
-      }
-
-      return reply.status(500).send({
-        error: 'Erro ao processar currículo.',
-        ...(isProd ? {} : { details: message || String(err) }),
-        reqId: request.id,
-      });
-    }
-  });
-
-  fastify.get('/resume/latest', async (request, reply) => {
-    const isAdmin = isAdminRequest(request);
-    const { sessionId } = await getOrCreateSessionId(request, reply);
-
-    const prisma = getPrisma();
-    const analysis = await prisma.analysis.findFirst({
-      where: { sessionId },
-      orderBy: { createdAt: 'desc' },
-    });
-
-    if (!analysis) {
-      return reply.status(404).send({ error: 'Nenhuma análise encontrada.' });
-    }
-
-    const evaluation = analysis.evaluation;
-    const creditsBalance = isAdmin ? 999999 : await getCreditsBalance(sessionId);
-    const usage = isAdmin
-      ? null
-      : await prisma.creditUsage.findFirst({ where: { sessionId, analysisId: analysis.id } });
-    const isUnlocked = isAdmin || !!usage;
-    const sections = Array.isArray(evaluation?.sections) ? evaluation.sections : [];
-    const lockedSectionsCount = isUnlocked
-      ? 0
-      : Array.isArray(evaluation?.lockedSections)
-        ? evaluation.lockedSections.length
-        : Math.max(0, sections.length - 2);
-    const lockedTipsCount = isUnlocked
-      ? 0
-      : Array.isArray(evaluation?.lockedSections)
-        ? evaluation.lockedSections.reduce((sum, section) => sum + (section?.tipCount || 0), 0)
-        : sections.slice(2).reduce((sum, section) => sum + (section?.tips?.length || 0), 0);
-
-    return reply.send(
-      buildResponse({
-        evaluation,
-        analysis,
-        isUnlocked,
-        lockedSectionsCount,
-        lockedTipsCount,
-        creditsBalance,
-      })
-    );
-  });
-
-  fastify.post('/resume/unlock-latest', async (request, reply) => {
-    const isAdmin = isAdminRequest(request);
-    const { sessionId } = await getOrCreateSessionId(request, reply);
-
-    const prisma = getPrisma();
-    const analysis = await prisma.analysis.findFirst({
-      where: { sessionId },
-      orderBy: { createdAt: 'desc' },
-    });
-
-    if (!analysis) {
-      return reply.status(404).send({ error: 'Nenhuma análise encontrada.' });
-    }
-
-    if (isAdmin) {
-      // Admin can always see full, but if this analysis was generated in free-mode we still need resumeText.
-      if (!analysis.resumeText) {
-        return reply.status(400).send({ error: 'Não foi possível desbloquear sem reavaliar. Envie o currículo novamente.' });
-      }
-
-      const evaluation = await evaluateResume(analysis.resumeText);
-      const updated = await prisma.analysis.update({
-        where: { id: analysis.id },
-        data: { evaluation },
-      });
-
-      return reply.send(
-        buildResponse({
-          evaluation: updated.evaluation,
-          analysis: updated,
-          isUnlocked: true,
-          lockedSectionsCount: 0,
-          lockedTipsCount: 0,
-          creditsBalance: 999999,
-        })
-      );
-    }
-
-    const creditsBalance = await getCreditsBalance(sessionId);
-    if (creditsBalance <= 0) {
-      return reply.status(402).send({ error: 'Sem créditos.' });
-    }
-
-    const alreadyUnlocked = await prisma.creditUsage.findFirst({
-      where: { sessionId, analysisId: analysis.id },
-    });
-    if (alreadyUnlocked) {
-      return reply.send(
-        buildResponse({
-          evaluation: analysis.evaluation,
-          analysis,
-          isUnlocked: true,
-          lockedSectionsCount: 0,
-          lockedTipsCount: 0,
-          creditsBalance,
-        })
-      );
-    }
-
-    if (!analysis.resumeText) {
-      return reply.status(400).send({ error: 'Não foi possível desbloquear sem reavaliar. Envie o currículo novamente.' });
-    }
-
-    const evaluation = await evaluateResume(analysis.resumeText);
-    const updated = await prisma.analysis.update({
-      where: { id: analysis.id },
-      data: { evaluation },
-    });
-
-    await consumeCredit(sessionId, analysis.id, 'unlock');
-    const newBalance = creditsBalance - 1;
-
-    return reply.send(
-      buildResponse({
-        evaluation: updated.evaluation,
-        analysis: updated,
-        isUnlocked: true,
-        lockedSectionsCount: 0,
-        lockedTipsCount: 0,
-        creditsBalance: newBalance,
-      })
-    );
-  });
-
-  fastify.get('/credits', async (request, reply) => {
-    const isAdmin = isAdminRequest(request);
-    const { sessionId } = await getOrCreateSessionId(request, reply);
-    const balance = isAdmin ? 999999 : await getCreditsBalance(sessionId);
-    return reply.send({ success: true, balance });
-  });
-
-  fastify.post('/credits/grant', async (request, reply) => {
-    if (!isAdminRequest(request)) {
-      return reply.status(403).send({ error: 'Forbidden' });
-    }
-
-    const { sessionId } = await getOrCreateSessionId(request, reply);
-    const credits = Number(request.body?.credits ?? 3);
-    const safeCredits = Number.isFinite(credits) && credits > 0 ? Math.floor(credits) : 3;
-
-    await grantCredits(sessionId, safeCredits, 'admin_grant');
-    const balance = await getCreditsBalance(sessionId);
-    return reply.send({ success: true, balance });
-  });
-
-  fastify.post('/credits/reset', async (request, reply) => {
-    if (!isAdminRequest(request)) {
-      return reply.status(403).send({ error: 'Forbidden' });
-    }
-
-    const { sessionId } = await getOrCreateSessionId(request, reply);
-    const result = await resetCredits(sessionId, 'admin_reset');
-    return reply.send({ success: true, balance: result.balance });
-  });
-
-  fastify.post('/payments/mercadopago/create-checkout', async (request, reply) => {
-    const { sessionId } = await getOrCreateSessionId(request, reply);
-
-    try {
-      const pref = await createCheckoutPreference({ sessionId });
-      return reply.send({ success: true, ...pref });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err || '');
-      const status =
-        err && typeof err === 'object' && 'status' in err && typeof err.status === 'number'
-          ? err.status
-          : 500;
-      return reply.status(status).send({ error: 'Falha ao criar checkout.', details: message });
-    }
-  });
-
-  fastify.post('/webhooks/mercadopago', async (request, reply) => {
-    const prisma = getPrisma();
-
-    // Mercado Pago can send notification as query params or JSON payload.
-    const q = request.query || {};
-    const b = request.body || {};
-    const type = q.type || b.type;
-    const dataId = q['data.id'] || q['data_id'] || b?.data?.id || b?.id;
-
-    if (!dataId) {
-      return reply.status(200).send({ ok: true });
-    }
-
-    if (type && type !== 'payment') {
-      return reply.status(200).send({ ok: true });
-    }
-
-    const paymentId = String(dataId);
-
-    const sigCheck = verifyMercadoPagoWebhookSignature({
-      signatureHeader: request.headers['x-signature'],
-      requestIdHeader: request.headers['x-request-id'],
-      dataId: paymentId,
-    });
-
-    if (!sigCheck.ok) {
-      request.log.warn(
-        {
-          reason: sigCheck.reason,
-          hasSignature: Boolean(request.headers['x-signature']),
-          hasRequestId: Boolean(request.headers['x-request-id']),
-          paymentId,
-        },
-        'Webhook Mercado Pago com assinatura inválida'
-      );
-      return reply.status(401).send({ ok: false });
-    }
-
-    // Idempotency: if we already processed this payment as approved, ignore.
-    const existing = await prisma.payment.findFirst({
-      where: { provider: 'mercadopago', paymentId },
-    });
-    if (existing?.processedAt) {
-      return reply.status(200).send({ ok: true });
-    }
-
-    let payment;
-    try {
-      payment = await fetchPayment(paymentId);
-    } catch (err) {
-      request.log.error({ err }, 'Falha ao buscar payment no Mercado Pago');
-      return reply.status(200).send({ ok: true });
-    }
-
-    const status = payment?.status;
-    const externalReference = payment?.external_reference;
-    const sessionId = externalReference ? String(externalReference) : null;
-
-    if (!sessionId) {
-      await prisma.payment.upsert({
-        where: { paymentId },
-        update: { status: status || 'unknown', raw: payment },
-        create: {
-          provider: 'mercadopago',
-          sessionId: 'unknown',
-          amount: payment?.transaction_amount || 0,
-          currency: payment?.currency_id || 'BRL',
-          paymentId,
-          status: status || 'unknown',
-          raw: payment,
-        },
-      });
-      return reply.status(200).send({ ok: true });
-    }
-
-    // Persist payment record (even if not approved yet)
-    await prisma.payment.upsert({
-      where: { paymentId },
-      update: { status: status || 'unknown', raw: payment, sessionId },
-      create: {
-        provider: 'mercadopago',
-        sessionId,
-        amount: payment?.transaction_amount || 0,
-        currency: payment?.currency_id || 'BRL',
-        paymentId,
-        status: status || 'unknown',
-        raw: payment,
-      },
-    });
-
-    if (status !== 'approved') {
-      return reply.status(200).send({ ok: true });
-    }
-
-    const credits = Number(process.env.CREDITS_PER_PURCHASE || 3);
-    const safeCredits = Number.isFinite(credits) && credits > 0 ? Math.floor(credits) : 3;
-
-    // Exactly-once processing: mark processed inside a transaction and only grant if we won the race.
-    await prisma.$transaction(async (tx) => {
-      const updated = await tx.payment.updateMany({
-        where: { paymentId, processedAt: null },
-        data: { processedAt: new Date(), status: 'approved', raw: payment, sessionId },
-      });
-
-      if (updated.count === 0) return;
-
-      await tx.creditGrant.create({
-        data: {
-          sessionId,
-          credits: safeCredits,
-          reason: 'mercadopago',
-        },
-      });
-    });
-
-    return reply.status(200).send({ ok: true });
+import { randomUUID } from 'node:crypto';
+import { ensureSession, findSession, matchesToken, UUID_PATTERN } from '../auth/session.js';
+import { getCreditsBalance, grantAdminCredits, hasUnlocked, resetAdminCredits, unlockWithCredit } from '../billing/credits.js';
+import { withSessionLock } from '../db/prisma.js';
+import { ApiError } from '../errors.js';
+import { retainedAnalysis } from '../services/retention.js';
+import { hasPremium, readReport, redactCommonIdentifiers, reportResponse } from '../services/resumeService.js';
+import { DEMO_RESUME_FILENAME, readDemoResume, reserveDemoGeminiRequest, selectDemoUpload } from '../services/portfolioDemo.js';
+import { protectPremiumSource, readPremiumSource } from '../services/premiumSource.js';
+
+function getAnalysisId(value) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !UUID_PATTERN.test(value)) throw new ApiError(400, 'Identificador da análise inválido.');
+  return value;
+}
+
+function findAnalysis(db, sessionId, id) {
+  return db.analysis.findFirst({
+    where: { id, sessionId, ...retainedAnalysis() },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
   });
 }
 
+function requireAnalysis(analysis) {
+  if (!analysis) throw new ApiError(404, 'Análise indisponível ou expirada.');
+  return analysis;
+}
+
+async function readUpload(request) {
+  if (!request.isMultipart()) throw new ApiError(400, 'Envie um currículo pelo formulário.');
+  let upload;
+  for await (const part of request.parts()) {
+    if (part.type !== 'file' || part.fieldname !== 'file') throw new ApiError(400, 'Envie somente um arquivo de currículo.');
+    const name = part.filename.split(/[\\/]/).pop().replace(/[\u0000-\u001f\u007f]/g, '').slice(-255);
+    upload = { name, bytes: await part.toBuffer() };
+  }
+  if (!upload?.bytes.length) throw new ApiError(400, 'Selecione um arquivo de currículo.');
+  return upload;
+}
+
+export async function resumeRoutes(app, { prisma, config, evaluate, extract }) {
+  const offer = config.MP_ACCESS_TOKEN || config.PORTFOLIO_DEMO
+    ? { amountCents: config.priceCents, credits: config.CREDITS_PER_PURCHASE, simulated: config.PORTFOLIO_DEMO }
+    : null;
+  let activeEvaluations = 0;
+  const respond = (analysis, report, unlocked, balance) => reportResponse(analysis, report, unlocked, balance, offer);
+  async function withEvaluationSlot(work) {
+    if (activeEvaluations >= config.MAX_CONCURRENT_EVALUATIONS) {
+      throw new ApiError(503, 'Há muitas análises em andamento. Tente novamente em instantes.');
+    }
+    activeEvaluations++;
+    try {
+      return await work();
+    } finally {
+      activeEvaluations--;
+    }
+  }
+
+  const evaluationsRateLimit = { config: { rateLimit: { max: config.EVALUATIONS_PER_MINUTE, timeWindow: '1 minute' } } };
+
+  if (config.PORTFOLIO_DEMO) {
+    app.get('/resume/demo-file', async (_request, reply) => {
+      reply.type('application/pdf');
+      reply.header('Content-Disposition', `attachment; filename="${DEMO_RESUME_FILENAME}"`);
+      return readDemoResume();
+    });
+  }
+
+  async function runEvaluation(text, report) {
+    if (config.PORTFOLIO_DEMO) await reserveDemoGeminiRequest(prisma, config.DEMO_DAILY_GEMINI_LIMIT);
+    return evaluate(text, report);
+  }
+
+  app.post('/resume/evaluate', evaluationsRateLimit, async (request, reply) => {
+    return withEvaluationSlot(async () => {
+      const input = await readUpload(request);
+      const upload = config.PORTFOLIO_DEMO ? await selectDemoUpload(input) : input;
+      const text = redactCommonIdentifiers(await extract(upload.bytes, upload.name));
+      const report = await runEvaluation(text);
+      const sessionId = await ensureSession(prisma, request, reply, config);
+      const id = randomUUID();
+      const locked = hasPremium(report);
+      const premiumSource = locked ? protectPremiumSource(text, id, config.PREMIUM_SOURCE_KEY) : null;
+
+      const analysis = await prisma.analysis.create({
+        data: {
+          id, sessionId, filename: upload.name, model: config.GEMINI_MODEL,
+          evaluation: report, complete: !locked, premiumSource,
+        },
+      });
+      return respond(analysis, report, !locked, await getCreditsBalance(prisma, sessionId));
+    });
+  });
+
+  app.get('/resume/latest', async (request) => {
+    const requestedId = getAnalysisId(request.query?.analysisId);
+    const sessionId = await findSession(prisma, request, config);
+    const analysis = requireAnalysis(sessionId && await findAnalysis(prisma, sessionId, requestedId));
+    const report = readReport(analysis.evaluation);
+    const [usage, balance] = await Promise.all([
+      hasUnlocked(prisma, sessionId, analysis.id),
+      getCreditsBalance(prisma, sessionId),
+    ]);
+    return respond(analysis, report, (!report.lockedSections?.length && Boolean(usage)) || !hasPremium(report), balance);
+  });
+
+  app.post('/resume/unlock-latest', evaluationsRateLimit, async (request) => {
+    const requestedId = getAnalysisId(request.body?.analysisId);
+    const sessionId = await findSession(prisma, request, config);
+    if (!sessionId) throw new ApiError(404, 'Análise indisponível ou expirada.');
+
+    const requestState = await withSessionLock(prisma, sessionId, async (tx) => {
+      const analysis = requireAnalysis(await findAnalysis(tx, sessionId, requestedId));
+      const report = readReport(analysis.evaluation);
+      const balance = await getCreditsBalance(tx, sessionId);
+      if (!hasPremium(report)) return { response: respond(analysis, report, true, balance) };
+
+      // Older, already generated reports only need a credit, not another model call.
+      if (!report.lockedSections?.length) {
+        const access = await unlockWithCredit(tx, sessionId, analysis.id);
+        if (!access.unlocked) throw new ApiError(402, 'Sem créditos para desbloquear.');
+        return { response: respond(analysis, report, true, access.balance) };
+      }
+
+      if (balance === 0 && !await hasUnlocked(tx, sessionId, analysis.id)) {
+        throw new ApiError(402, 'Sem créditos para desbloquear.');
+      }
+      const startedAt = new Date();
+      const cutoff = new Date(startedAt.getTime() - config.GEMINI_TIMEOUT_MS - 15_000);
+      const inProgress = await tx.analysis.findFirst({
+        where: { sessionId, premiumStartedAt: { gt: cutoff } },
+        select: { id: true },
+      });
+      if (inProgress) throw new ApiError(409, 'Já existe um relatório em geração. Aguarde e tente novamente.');
+
+      await tx.analysis.update({ where: { id: analysis.id }, data: { premiumStartedAt: startedAt } });
+      return { analysis, report, startedAt };
+    });
+    if (requestState.response) return requestState.response;
+
+    const { analysis, report, startedAt } = requestState;
+    try {
+      const text = readPremiumSource(analysis, config.PREMIUM_SOURCE_KEY);
+      const completed = await withEvaluationSlot(() => runEvaluation(text, report));
+      return await withSessionLock(prisma, sessionId, async (tx) => {
+        const current = requireAnalysis(await findAnalysis(tx, sessionId, analysis.id));
+        if (current.premiumStartedAt?.getTime() !== startedAt.getTime()) {
+          throw new ApiError(409, 'A geração foi reiniciada. Consulte o relatório novamente.');
+        }
+        const access = await unlockWithCredit(tx, sessionId, analysis.id);
+        if (!access.unlocked) throw new ApiError(402, 'Sem créditos para desbloquear.');
+        await tx.analysis.update({
+          where: { id: analysis.id },
+          data: {
+            evaluation: completed, complete: true, resumeText: null,
+            premiumSource: null, premiumStartedAt: null,
+          },
+        });
+        return respond(current, completed, true, access.balance);
+      });
+    } catch (error) {
+      await prisma.analysis.updateMany({
+        where: { id: analysis.id, premiumStartedAt: startedAt },
+        data: { premiumStartedAt: null },
+      }).catch(() => request.log.warn('Não foi possível liberar a tentativa de geração agora.'));
+      throw error;
+    }
+  });
+
+  app.get('/credits', async (request) => {
+    const sessionId = await findSession(prisma, request, config);
+    return { success: true, balance: sessionId ? await getCreditsBalance(prisma, sessionId) : 0 };
+  });
+
+  async function adminSession(request) {
+    if (!matchesToken(request.headers['x-admin-token'], config.ADMIN_TOKEN)) throw new ApiError(403, 'Acesso negado.');
+    const sessionId = await findSession(prisma, request, config);
+    if (!sessionId) throw new ApiError(404, 'Sessão indisponível.');
+    return sessionId;
+  }
+
+  app.post('/credits/grant', async (request) => {
+    const sessionId = await adminSession(request);
+    const credits = request.body?.credits ?? 3;
+    if (!Number.isInteger(credits) || credits < 1 || credits > 100) throw new ApiError(400, 'Quantidade de créditos inválida.');
+    return { success: true, balance: await grantAdminCredits(prisma, sessionId, credits) };
+  });
+
+  app.post('/credits/reset', async (request) => {
+    const sessionId = await adminSession(request);
+    return { success: true, balance: await resetAdminCredits(prisma, sessionId) };
+  });
+}

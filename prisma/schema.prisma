@@ -1,10 +1,12 @@
 generator client {
-  provider = "prisma-client-js"
+  provider = "prisma-client"
+  output = "../src/generated/prisma"
+  moduleFormat = "esm"
+  importFileExtension = "ts"
 }
 
 datasource db {
   provider = "postgresql"
-  url      = env("DATABASE_URL")
 }
 
 model Session {
@@ -15,6 +17,7 @@ model Session {
   creditGrants CreditGrant[]
   creditUsages CreditUsage[]
   payments     Payment[]
+  checkoutOrders CheckoutOrder[]
 }
 
 model Analysis {
@@ -28,10 +31,15 @@ model Analysis {
   resumeText String? @db.Text
 
   evaluation Json
+  complete   Boolean @default(false)
+
+  premiumSource    String?   @db.Text
+  premiumStartedAt DateTime?
 
   session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
 
   @@index([sessionId, createdAt(sort: Desc)])
+  @@index([createdAt])
 }
 
 model CreditGrant {
@@ -59,6 +67,7 @@ model CreditUsage {
   session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
 
   @@index([sessionId, createdAt(sort: Desc)])
+  @@unique([sessionId, analysisId])
 }
 
 model Payment {
@@ -81,4 +90,39 @@ model Payment {
 
   @@index([provider, createdAt(sort: Desc)])
   @@index([sessionId, createdAt(sort: Desc)])
+}
+
+
+enum CheckoutStatus {
+  creating
+  pending
+  failed
+  approved
+  refunded
+}
+
+model CheckoutOrder {
+  id           String         @id @default(uuid())
+  sessionId    String
+  analysisId   String
+  amountCents  Int
+  currency     String
+  credits      Int
+  provider     String         @default("mercadopago")
+  status       CheckoutStatus @default(creating)
+  preferenceId String?        @unique
+  paymentId    String?        @unique
+  checkoutUrl  String?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+  expiresAt    DateTime
+
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, analysisId, createdAt(sort: Desc)])
+}
+
+model DemoGeminiUsage {
+  day   DateTime @id @db.Date
+  calls Int
 }

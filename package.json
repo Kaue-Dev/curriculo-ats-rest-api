@@ -1,7 +1,7 @@
 {
   "name": "curriculo-ats-api",
   "version": "1.0.0",
-  "description": "API para avaliação de currículos com Fastify e Gemini.",
+  "description": "API para avalia\u00e7\u00e3o de curr\u00edculos com Fastify e Gemini.",
   "main": "src/server.js",
   "type": "module",
   "scripts": {
@@ -10,7 +10,11 @@
     "list-models": "node scripts/list-models.js",
     "postinstall": "prisma generate",
     "prisma:generate": "prisma generate",
-    "prisma:migrate": "prisma migrate dev"
+    "prisma:migrate": "prisma migrate dev",
+    "test": "node --test",
+    "test:integration": "node --test test/integration.test.js",
+    "prisma:deploy": "prisma migrate deploy",
+    "prisma:validate": "prisma validate"
   },
   "keywords": [
     "node",
@@ -20,14 +24,25 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "@fastify/cors": "^8.4.2",
-    "@fastify/multipart": "^7.7.3",
-    "@google/generative-ai": "^0.21.0",
-    "@prisma/client": "^6.19.2",
-    "dotenv": "^16.6.1",
-    "fastify": "^4.28.1",
-    "mammoth": "^1.11.0",
-    "pdf-parse": "^1.1.4",
-    "prisma": "^6.19.2"
+    "@fastify/multipart": "^10.1.9",
+    "@fastify/rate-limit": "^11.3.0",
+    "@google/genai": "^3.9.0",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "dotenv": "^17.0.0",
+    "fastify": "^5.12.8",
+    "pdfjs-dist": "^6.5.438",
+    "prisma": "7.10.1",
+    "saxes": "^6.0.0",
+    "yauzl": "^3.4.0",
+    "zod": "^4.6.7"
+  },
+  "engines": {
+    "node": "24.x"
+  },
+  "overrides": {
+    "@prisma/config": {
+      "effect": "3.22.6"
+    }
   }
 }

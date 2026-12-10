@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: curriculo-ats-api-demo
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npm ci
+    startCommand: npm run prisma:deploy && npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "24.24.0"
+      - key: NODE_ENV
+        value: "production"
+      - key: PORTFOLIO_DEMO
+        value: "true"
+      - key: DEMO_DAILY_GEMINI_LIMIT
+        value: "20"
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: MAX_CONCURRENT_EVALUATIONS
+        value: "2"
+      - key: EVALUATIONS_PER_MINUTE
+        value: "10"
+      - key: FRONTEND_URL
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: INTERNAL_API_TOKEN
+        sync: false
+      - key: PREMIUM_SOURCE_KEY
+        sync: false

@@ -1,75 +1,27 @@
-import crypto from 'node:crypto';
-import { getPrisma } from '../db/prisma.js';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 
-const SESSION_COOKIE_NAME = process.env.SESSION_COOKIE_NAME || 'cv_session';
+export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function parseCookies(cookieHeader) {
-  const cookies = {};
-  if (!cookieHeader) return cookies;
-
-  const parts = cookieHeader.split(';');
-  for (const part of parts) {
-    const idx = part.indexOf('=');
-    if (idx === -1) continue;
-    const key = part.slice(0, idx).trim();
-    const value = part.slice(idx + 1).trim();
-    if (!key) continue;
-    cookies[key] = decodeURIComponent(value);
-  }
-
-  return cookies;
+export function matchesToken(provided, expected) {
+  if (typeof provided !== 'string' || !expected) return false;
+  const hash = (value) => createHash('sha256').update(value).digest();
+  return timingSafeEqual(hash(provided), hash(expected));
 }
 
-function buildSetCookie({ name, value, isProd }) {
-  const chunks = [
-    `${name}=${encodeURIComponent(value)}`,
-    'Path=/',
-    'HttpOnly',
-    'SameSite=Lax',
-    `Max-Age=${60 * 60 * 24 * 365}`, // 1 year
-  ];
-  if (isProd) chunks.push('Secure');
-  return chunks.join('; ');
+export async function findSession(prisma, request, config) {
+  const name = `${config.SESSION_COOKIE_NAME}=`;
+  const cookie = request.headers.cookie?.split(';').map((part) => part.trim()).find((part) => part.startsWith(name));
+  const id = cookie?.slice(name.length);
+  if (!id || !UUID_PATTERN.test(id)) return null;
+  const session = await prisma.session.findUnique({ where: { id }, select: { id: true } });
+  return session?.id ?? null;
 }
 
-export function getAdminTokenFromRequest(request) {
-  const header = request.headers['x-admin-token'];
-  if (!header) return null;
-  if (Array.isArray(header)) return header[0] || null;
-  return String(header);
+export async function ensureSession(prisma, request, reply, config) {
+  const existing = await findSession(prisma, request, config);
+  if (existing) return existing;
+  const { id } = await prisma.session.create({ data: { id: randomUUID() }, select: { id: true } });
+  const cookie = `${config.SESSION_COOKIE_NAME}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000`;
+  reply.header('Set-Cookie', config.production ? `${cookie}; Secure` : cookie);
+  return id;
 }
-
-export function isAdminRequest(request) {
-  const expected = process.env.ADMIN_TOKEN;
-  if (!expected) return false;
-  const provided = getAdminTokenFromRequest(request);
-  if (!provided) return false;
-  try {
-    return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
-  } catch {
-    return false;
-  }
-}
-
-export async function getOrCreateSessionId(request, reply) {
-  const isProd = process.env.NODE_ENV === 'production';
-  const cookieHeader = request.headers.cookie;
-  const cookies = parseCookies(cookieHeader);
-  const existing = cookies[SESSION_COOKIE_NAME];
-
-  const prisma = getPrisma();
-
-  if (existing) {
-    const session = await prisma.session.findUnique({ where: { id: existing } });
-    if (session) return { sessionId: session.id };
-  }
-
-  const sessionId = crypto.randomUUID();
-  await prisma.session.create({ data: { id: sessionId } });
-
-  const setCookie = buildSetCookie({ name: SESSION_COOKIE_NAME, value: sessionId, isProd });
-  reply.header('Set-Cookie', setCookie);
-
-  return { sessionId };
-}
-

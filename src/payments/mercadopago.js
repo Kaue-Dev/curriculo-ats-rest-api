@@ -1,174 +1,128 @@
-import { getPrisma } from '../db/prisma.js';
-import crypto from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { ApiError } from '../errors.js';
 
-const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN;
-const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:3000';
-const MP_WEBHOOK_URL = process.env.MP_WEBHOOK_URL || '';
-const MP_WEBHOOK_SECRET = process.env.MP_WEBHOOK_SECRET || '';
+const PAYMENT_ID = /^\d{1,24}$/;
+const MAX_TIMESTAMP_AGE_MS = 24 * 60 * 60_000;
 
-const PRICE_BRL = Number(process.env.PRICE_BRL || 7.9);
-const CREDITS_PER_PURCHASE = Number(process.env.CREDITS_PER_PURCHASE || 3);
-
-function assertConfigured() {
-  if (!MP_ACCESS_TOKEN) throw new Error('MP_ACCESS_TOKEN não configurado.');
+export function getPaymentId(value) {
+  if (typeof value !== 'string' && !Number.isSafeInteger(value)) return null;
+  const id = String(value);
+  return PAYMENT_ID.test(id) ? id : null;
 }
 
-function buildBackUrls() {
-  let baseUrl;
+export function verifyWebhook({ signature, requestId, paymentId, secret, now = Date.now() }) {
+  if (!secret || typeof signature !== 'string' || typeof requestId !== 'string' ||
+      !/^[\w-]{1,128}$/.test(requestId) || !getPaymentId(paymentId)) return false;
+
+  const fields = new Map();
+  for (const part of signature.split(',')) {
+    const match = /^(ts|v1)=(\w+)$/.exec(part.trim());
+    if (!match) continue;
+    if (fields.has(match[1])) return false;
+    fields.set(match[1], match[2]);
+  }
+  const timestamp = fields.get('ts') ?? '';
+  const digest = fields.get('v1') ?? '';
+  if (!/^\d{10}(?:\d{3})?$/.test(timestamp) || !/^[0-9a-f]{64}$/i.test(digest)) return false;
+  const time = Number(timestamp) * (timestamp.length === 10 ? 1_000 : 1);
+  if (time > now + 5 * 60_000 || now - time > MAX_TIMESTAMP_AGE_MS) return false;
+
+  const manifest = `id:${paymentId};request-id:${requestId};ts:${timestamp};`;
+  const expected = createHmac('sha256', secret).update(manifest).digest();
+  return timingSafeEqual(expected, Buffer.from(digest, 'hex'));
+}
+
+function validCheckoutUrl(value) {
+  if (typeof value !== 'string') return false;
+  let url;
   try {
-    baseUrl = new URL(FRONTEND_URL);
+    url = new URL(value);
   } catch {
-    throw new Error(`FRONTEND_URL inválida: "${FRONTEND_URL}". Use algo como http://localhost:3000`);
+    return false;
+  }
+  return url.protocol === 'https:' && !url.username && !url.password && !url.port &&
+    /(^|\.)mercadopago\.com(\.br)?$/.test(url.hostname);
+}
+
+export function createMercadoPagoClient(config, fetchPaymentApi = globalThis.fetch) {
+  if (!config.MP_ACCESS_TOKEN) return null;
+
+  async function request(path, body) {
+    try {
+      const response = await fetchPaymentApi(`https://api.mercadopago.com${path}`, {
+        method: body ? 'POST' : 'GET',
+        headers: {
+          Authorization: `Bearer ${config.MP_ACCESS_TOKEN}`,
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(8_000),
+        redirect: 'error',
+      });
+      if (!response.ok) throw new Error('Falha do provedor de pagamento.');
+      return await response.json();
+    } catch {
+      throw new ApiError(503, 'O serviço de pagamento está indisponível. Tente novamente.');
+    }
   }
 
-  const isTestToken = MP_ACCESS_TOKEN?.includes('TEST');
-  if (!isTestToken && baseUrl.protocol !== 'https:') {
-    throw new Error('FRONTEND_URL deve usar https em produção (token APP_USR).');
+  function returnUrl(status, orderId) {
+    const url = new URL('/', config.FRONTEND_URL);
+    url.searchParams.set('mp', status);
+    url.searchParams.set('checkout', orderId);
+    url.hash = 'input-cv';
+    return url.href;
   }
 
   return {
-    success: new URL('/?mp=success', baseUrl.origin).toString(),
-    pending: new URL('/?mp=pending', baseUrl.origin).toString(),
-    failure: new URL('/?mp=failure', baseUrl.origin).toString(),
-  };
-}
-
-function parseWebhookSignatureHeader(signatureHeader) {
-  const out = {};
-  for (const part of String(signatureHeader || '').split(',')) {
-    const [k, v] = part.split('=');
-    if (!k || !v) continue;
-    out[k.trim()] = v.trim();
-  }
-  return { ts: out.ts, v1: out.v1 };
-}
-
-export function verifyMercadoPagoWebhookSignature({ signatureHeader, requestIdHeader, dataId }) {
-  if (!MP_WEBHOOK_SECRET) return { ok: true, skipped: true };
-
-  const signature = String(signatureHeader || '').trim();
-  const requestId = String(requestIdHeader || '').trim();
-  const id = String(dataId || '').trim();
-
-  if (!signature || !requestId || !id) {
-    return { ok: false, reason: 'missing_signature_or_request_id_or_data_id' };
-  }
-
-  const { ts, v1 } = parseWebhookSignatureHeader(signature);
-  if (!ts || !v1) return { ok: false, reason: 'invalid_signature_header_format' };
-
-  let tsNum = Number(ts);
-  if (!Number.isFinite(tsNum)) return { ok: false, reason: 'invalid_ts' };
-  if (tsNum < 1e12) tsNum *= 1000; // seconds -> ms
-
-  const now = Date.now();
-  const skewMs = Math.abs(now - tsNum);
-  if (skewMs > 10 * 60 * 1000) {
-    return { ok: false, reason: 'ts_out_of_tolerance' };
-  }
-
-  // Docs mention: if the ID is strictly alphanumeric, convert to lowercase.
-  const idForManifest = /^[A-Z0-9]+$/.test(id) ? id.toLowerCase() : id;
-
-  const manifest = `id:${idForManifest};request-id:${requestId};ts:${ts};`;
-  const expectedHex = crypto.createHmac('sha256', MP_WEBHOOK_SECRET).update(manifest).digest('hex');
-
-  if (!/^[0-9a-fA-F]{64}$/.test(v1) || !/^[0-9a-f]{64}$/.test(expectedHex)) {
-    return { ok: false, reason: 'invalid_hex' };
-  }
-
-  const expected = Buffer.from(expectedHex, 'hex');
-  const received = Buffer.from(v1, 'hex');
-  if (expected.length !== received.length) return { ok: false, reason: 'length_mismatch' };
-
-  const ok = crypto.timingSafeEqual(expected, received);
-  return ok ? { ok: true } : { ok: false, reason: 'signature_mismatch' };
-}
-
-export async function createCheckoutPreference({ sessionId }) {
-  assertConfigured();
-
-  const body = {
-    items: [
-      {
-        title: `Desbloqueio premium (3 créditos)`,
-        quantity: 1,
-        currency_id: 'BRL',
-        unit_price: PRICE_BRL,
-      },
-    ],
-    payment_methods: {
-      // Keep only PIX + credit card
-      excluded_payment_types: [{ id: 'ticket' }, { id: 'atm' }, { id: 'debit_card' }, { id: 'prepaid_card' }],
-      installments: 1,
+    async createPreference(order) {
+      const data = await request('/checkout/preferences', {
+        items: [{
+          id: 'ats-credits',
+          title: `Análise de currículo ATS (${order.credits} créditos)`,
+          quantity: 1,
+          currency_id: order.currency,
+          unit_price: order.amountCents / 100,
+        }],
+        external_reference: order.id,
+        metadata: { checkout_order_id: order.id },
+        back_urls: {
+          success: returnUrl('success', order.id),
+          pending: returnUrl('pending', order.id),
+          failure: returnUrl('failure', order.id),
+        },
+        auto_return: 'approved',
+        notification_url: config.MP_WEBHOOK_URL,
+        expires: true,
+        expiration_date_from: order.createdAt.toISOString(),
+        expiration_date_to: order.expiresAt.toISOString(),
+        payment_methods: {
+          excluded_payment_types: ['ticket', 'atm', 'debit_card', 'prepaid_card'].map((id) => ({ id })),
+          installments: 1,
+        },
+        statement_descriptor: 'Curriculo ATS',
+      });
+      const url = config.MP_ENVIRONMENT === 'sandbox' ? data?.sandbox_init_point : data?.init_point;
+      if (typeof data?.id !== 'string' || data.id.length > 128 || !validCheckoutUrl(url)) {
+        throw new ApiError(502, 'O checkout retornou dados inválidos.');
+      }
+      return { preferenceId: data.id, checkoutUrl: url };
     },
-    external_reference: sessionId,
-    back_urls: buildBackUrls(),
-    auto_return: 'approved',
-    statement_descriptor: 'Curriculo ATS',
-    ...(MP_WEBHOOK_URL ? { notification_url: MP_WEBHOOK_URL } : {}),
-    metadata: {
-      sessionId,
-      credits: CREDITS_PER_PURCHASE,
+    fetchPayment(paymentId) {
+      return request(`/v1/payments/${paymentId}`);
     },
   };
-
-  const response = await fetch('https://api.mercadopago.com/checkout/preferences', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${MP_ACCESS_TOKEN}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-  });
-
-  const json = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const message = json?.message || json?.error || response.statusText || 'Erro Mercado Pago.';
-    const err = new Error(`[MercadoPago] ${message}`);
-    err.status = response.status;
-    err.raw = json;
-    throw err;
-  }
-
-  const prisma = getPrisma();
-  await prisma.payment.create({
-    data: {
-      provider: 'mercadopago',
-      sessionId,
-      amount: PRICE_BRL,
-      currency: 'BRL',
-      preferenceId: json.id || null,
-      status: 'created',
-      raw: json,
-    },
-  });
-
-  return {
-    preferenceId: json.id,
-    initPoint: json.init_point,
-    sandboxInitPoint: json.sandbox_init_point,
-  };
 }
 
-export async function fetchPayment(paymentId) {
-  assertConfigured();
-
-  const response = await fetch(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${MP_ACCESS_TOKEN}`,
-    },
-  });
-
-  const json = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const message = json?.message || json?.error || response.statusText || 'Erro Mercado Pago.';
-    const err = new Error(`[MercadoPago] ${message}`);
-    err.status = response.status;
-    err.raw = json;
-    throw err;
-  }
-
-  return json;
+export function matchesPayment(order, providerPayment, paymentId, config) {
+  const amount = providerPayment?.transaction_amount;
+  if ((typeof amount !== 'number' && typeof amount !== 'string') ||
+      !/^\d{1,5}(\.\d{1,2})?$/.test(String(amount))) return false;
+  return getPaymentId(providerPayment.id) === paymentId &&
+    providerPayment.external_reference === order.id &&
+    providerPayment.metadata?.checkout_order_id === order.id &&
+    providerPayment.currency_id === order.currency &&
+    Math.round(Number(amount) * 100) === order.amountCents &&
+    (config.MP_ENVIRONMENT !== 'production' || providerPayment.live_mode === true) &&
+    (!config.MP_COLLECTOR_ID || String(providerPayment.collector_id) === config.MP_COLLECTOR_ID);
 }

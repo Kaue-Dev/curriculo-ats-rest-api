@@ -11,15 +11,14 @@ if (!apiKey) {
 const url = "https://generativelanguage.googleapis.com/v1beta/models";
 
 const response = await fetch(url, {
+  signal: AbortSignal.timeout(10_000),
   headers: {
     "x-goog-api-key": apiKey,
   },
 });
 
 if (!response.ok) {
-  const text = await response.text().catch(() => "");
   console.error(`Falha ao listar modelos: ${response.status} ${response.statusText}`);
-  if (text) console.error(text);
   process.exit(1);
 }
 
@@ -51,6 +50,6 @@ for (const m of supported) {
 
 console.log("\nSugestão:");
 console.log(
-  "- Pegue o sufixo depois de `models/` e use em GEMINI_MODEL. Ex: `models/gemini-2.0-flash` => GEMINI_MODEL=gemini-2.0-flash"
+  "- Pegue o sufixo depois de `models/` e use em GEMINI_MODEL. Ex: `models/gemini-3.5-flash-lite` => GEMINI_MODEL=gemini-3.5-flash-lite"
 );
 

@@ -1,55 +1,27 @@
 import 'dotenv/config';
-import Fastify from 'fastify';
-import fastifyCors from '@fastify/cors';
-import fastifyMultipart from '@fastify/multipart';
-import { resumeRoutes } from './routes/resumeRoutes.js';
+import { createApp } from './app.js';
+import { readConfig } from './config/env.js';
+import { createPrisma } from './db/prisma.js';
 
-process.on('uncaughtException', (err) => {
-  // eslint-disable-next-line no-console
-  console.error('[uncaughtException]', err);
-  process.exit(1);
-});
+const config = readConfig();
+const prisma = createPrisma(config.DATABASE_URL);
+const app = await createApp({ config, prisma });
 
-process.on('unhandledRejection', (err) => {
-  // eslint-disable-next-line no-console
-  console.error('[unhandledRejection]', err);
-  process.exit(1);
-});
-
-const fastify = Fastify({
-  logger: true
-});
-
-// CORS para o frontend em Next.js
-await fastify.register(fastifyCors, {
-  origin: true, // em produção, troque para o domínio do seu front
-});
-
-// Multipart para upload de arquivos
-await fastify.register(fastifyMultipart, {
-  limits: {
-    fileSize: 5 * 1024 * 1024, // 5MB
-    files: 1,
-  }
-});
-
-fastify.get('/health', async () => {
-  return { status: 'ok' };
-});
-
-// Rotas de currículo
-await fastify.register(resumeRoutes);
-
-const PORT = process.env.PORT || 3001;
-
-try {
-  await fastify.listen({ port: Number(PORT), host: '0.0.0.0' });
-  fastify.log.info(
-    { port: Number(PORT), nodeEnv: process.env.NODE_ENV || null },
-    'Servidor rodando'
-  );
-} catch (err) {
-  fastify.log.error(err);
-  process.exit(1);
+app.addHook('onClose', () => prisma.$disconnect());
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, async () => {
+    try {
+      await app.close();
+    } catch {
+      process.exitCode = 1;
+    }
+  });
 }
-
+try {
+  await prisma.$queryRaw`SELECT 1`;
+  await app.listen({ port: config.PORT, host: config.HOST });
+} catch (error) {
+  app.log.error({ name: error.name, code: error.code }, 'Falha ao iniciar o servidor.');
+  await app.close();
+  process.exitCode = 1;
+}
