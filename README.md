@@ -1,51 +1,112 @@
-# Currículo ATS API
+# Currículo ATS · API
 
-API Fastify para extrair texto de currículos, gerar relatórios via Gemini e vender créditos com Mercado Pago Checkout Pro. Usa Node.js 24 LTS e PostgreSQL.
+API em **Fastify** que extrai texto de currículos, gera avaliações com o **Gemini** e controla sessões, créditos e acesso ao relatório completo em **PostgreSQL**, via **Prisma**.
+
+**[Abrir a demonstração](https://curriculo-ats-nextjs.vercel.app/)** · [Repositório do frontend](https://github.com/Kaue-Dev/curriculo-ats-nextjs) · [Health check público](https://curso-nodejs-apis-restful-production.up.railway.app/health)
+
+## A API em execução
+
+### Health check
+
+O endpoint público `GET /health` responde com HTTP 200 e `{"status":"ok"}` quando a instância está respondendo.
+
+![Captura do health check público da API retornando status ok](docs/screenshots/health.jpg)
+
+### Resultado da análise no frontend
+
+O Next.js renderiza o relatório devolvido pela API. A captura mostra uma avaliação do currículo fictício depois da liberação das seções adicionais.
+
+![Relatório completo gerado pela API, com notas por seção e dicas de Formação](docs/screenshots/relatorio.jpg)
+
+## Como a análise funciona
+
+1. O Next.js recebe o arquivo e faz a chamada à API com o token interno e o cookie da sessão.
+2. A API extrai o texto em um worker com limites de tamanho, memória e tempo. No modo demo, confere se o arquivo é idêntico ao PDF de exemplo. Fora da demo, aceita PDF com texto selecionável ou DOCX de até 5 MB.
+3. O Gemini gera a prévia. A API valida a estrutura do retorno, calcula a nota e entrega as sugestões iniciais e as contagens de conteúdo bloqueado.
+4. O checkout credita o saldo da sessão após a confirmação. A API solicita as dicas adicionais ao Gemini e debita um crédito somente se a geração e a liberação forem concluídas.
+
+| Componente | Responsabilidade |
+| --- | --- |
+| [`src/routes/`](src/routes/) | Rotas de análise, saldo, checkout e webhook. |
+| [`src/services/`](src/services/) | Extração, avaliação, cota da demo, criptografia do rascunho e retenção. |
+| [`src/billing/`](src/billing/) e [`src/payments/`](src/payments/) | Saldo, registro de pedidos, idempotência e integração com o Mercado Pago. |
+| [`prisma/`](prisma/) | Schema PostgreSQL e migrações versionadas. |
+| [`test/`](test/) | Testes unitários e de integração com PostgreSQL. |
+
+## Rotas principais
+
+As rotas de análise e checkout são chamadas pelo Next.js. Quando configurado, o backend exige o segredo no cabeçalho `x-internal-token`. O histórico, os pedidos e os créditos são associados à sessão do navegador.
+
+| Método e rota | Comportamento |
+| --- | --- |
+| `GET /health` | Health check público. |
+| `GET /resume/demo-file` | Fornece o PDF fictício no modo demo. |
+| `POST /resume/evaluate` | Recebe um arquivo multipart no campo `file` e gera a prévia. |
+| `GET /resume/latest` | Recupera um relatório da sessão enquanto ele estiver disponível. |
+| `POST /resume/unlock-latest` | Gera ou libera as seções adicionais com um crédito. |
+| `GET /credits` | Consulta o saldo da sessão. |
+| `POST /payments/mercadopago/create-checkout` | Cria o pedido no modo em uso e retorna a URL do checkout. |
+| `GET /payments/mercadopago/checkouts/:id` | Consulta o status do pedido da sessão. |
+| `POST /payments/demo/checkouts/:id/approve` | Confirma o pedido simulado no modo demo. |
+| `POST /webhooks/mercadopago` | Recebe a notificação e verifica a assinatura e o pagamento com o provedor. |
 
 ## Rodar localmente
 
-1. Copie `.env.example` para `.env` e preencha `DATABASE_URL` e `GEMINI_API_KEY`. Crie a chave no [Google AI Studio](https://aistudio.google.com/apikey) e gere `PREMIUM_SOURCE_KEY` com `openssl rand -hex 32`. Guarde os segredos no backend.
-2. Execute `npm ci` e `npm run prisma:deploy`.
-3. Rode `npm run dev`. Configure o frontend para usar a URL da API.
-4. Confira `GET /health`. A avaliação aceita PDF com texto selecionável e DOCX até 5 MB.
+Use **Node.js 24**, npm, PostgreSQL e uma chave do [Google AI Studio](https://aistudio.google.com/apikey). Crie o banco local antes de aplicar as migrações.
 
-O frontend é o intermediário da API. Use o mesmo `INTERNAL_API_TOKEN` no backend e no servidor Next.js, com pelo menos 32 caracteres aleatórios. Em produção, configure `NODE_ENV=production`, a origem HTTPS do frontend e as chaves de ambiente. Mantenha o backend em rede privada quando possível. Se o painel administrativo antigo foi usado no navegador, rotacione o `ADMIN_TOKEN` ao atualizar. As rotas públicas do backend são o health check e o webhook autenticado pelo Mercado Pago.
+1. Copie o [arquivo de exemplo](.env.example) para `.env` e preencha os valores da tabela.
+2. Use `openssl rand -hex 32` duas vezes para gerar `INTERNAL_API_TOKEN` e `PREMIUM_SOURCE_KEY` com valores distintos.
+3. Instale as dependências, aplique as migrações e inicie a API.
 
-O texto é extraído em um worker com limites de recursos. O Gemini recebe o texto necessário para gerar o relatório, com remoção de formatos comuns de e-mail, CPF e telefone. A prévia contém duas seções de dicas e o número de seções bloqueadas. Para o desbloqueio, o texto com identificadores comuns mascarados fica criptografado com AES-256-GCM até a geração completar ou a análise expirar em 24 horas. A rotina executada a cada minuto remove análises vencidas. Preserve a chave de criptografia entre reinícios para poder completar rascunhos já iniciados. A primeira execução ocorre na inicialização. O saldo de créditos e o registro do pagamento são preservados. Os limites de carga configurados são por processo e usam o IP da conexão com o backend. Atrás do Next.js, esse IP pode ser compartilhado. Dimensione `EVALUATIONS_PER_MINUTE` e `MAX_CONCURRENT_EVALUATIONS` de acordo com a capacidade e a cota do Gemini.
+```bash
+cp .env.example .env
+# Edite .env com os valores do seu ambiente antes de continuar.
+npm ci
+npm run prisma:deploy
+npm run dev
+```
 
-## Pagamentos
+Em outro terminal, execute `curl -fsS http://localhost:3001/health`. Para testar pelo navegador, inicie também o [frontend](https://github.com/Kaue-Dev/curriculo-ats-nextjs).
 
-Para ativar o checkout, configure `MP_ACCESS_TOKEN`, `MP_WEBHOOK_SECRET`, `MP_WEBHOOK_URL` e `FRONTEND_URL` HTTPS. Deixe `MP_ENVIRONMENT=sandbox` para testes e cadastre a notificação de pagamento para `POST /webhooks/mercadopago`. Em produção, configure também `MP_COLLECTOR_ID`. O webhook consulta o pagamento na API do provedor e usa o valor, moeda e quantidade de créditos registrados no pedido. A assinatura original do webhook e o ID do pedido são obrigatórios.
-
-O pedido usa uma referência própria. A confirmação verificada credita o saldo. Quando o relatório original ainda está disponível, o frontend solicita a geração das seções adicionais e um crédito é debitado somente se a geração for concluída. Quando ele já estiver desbloqueado ou expirado, os créditos ficam no saldo. Um estorno integral reverte os créditos do pedido uma única vez. Relatórios já liberados mantêm o acesso enquanto vigentes. Usos anteriores consomem os próximos créditos se o estorno superar o saldo atual.
-
-Para testar a integração do provedor sem cobrar dinheiro real, use as [contas de teste do Checkout Pro](https://www.mercadopago.com.br/developers/pt/docs/checkout-pro-preferences/test-accounts) e uma URL HTTPS pública para o webhook e o retorno. Use uma janela anônima com o comprador de teste.
-
-Ao atualizar uma implantação que já aceitava compras, reconcilie preferências ainda abertas do checkout antigo antes da troca. Os pagamentos e saldos históricos permanecem no banco. O webhook novo só concede créditos automaticamente para pedidos criados no fluxo novo.
-
-## Verificações
-
-- `npm test` roda os testes de extração, validação e projeção do relatório.
-- Para executar também a integração, use um banco **isolado para testes**. Rode `npm run prisma:deploy` contra esse banco e atribua a mesma URL a `TEST_DATABASE_URL` ao executar `npm test`.
-- `npm run prisma:validate` verifica o schema. `npm run list-models` ajuda a verificar a disponibilidade de modelos na conta Gemini.
-
-## Publicar a demonstração de portfólio
-
-O arquivo `render.yaml` configura a API como Web Service gratuito. Conecte o repositório no [Render](https://dashboard.render.com/) por **New → Blueprint** e selecione a branch escolhida para o portfólio. O blueprint instala as dependências, aplica as migrações e inicia a API.
-
-Use um banco separado no plano **Free** do [Neon](https://console.neon.tech/), de preferência na região AWS US West (Oregon). Copie a URL **direta** em **Connect**, com TLS habilitado, para o campo `DATABASE_URL` do Render. Mantenha as outras variáveis solicitadas pelo blueprint no painel de ambiente.
-
-| Variável | Valor |
+| Variável | Configuração |
 | --- | --- |
-| `FRONTEND_URL` | Origem pública da Vercel em HTTPS, por exemplo `https://seu-projeto.vercel.app`. |
-| `GEMINI_API_KEY` | Chave de um projeto separado no [Google AI Studio](https://aistudio.google.com/apikey) sem faturamento habilitado, para se limitar à cota gratuita. |
-| `INTERNAL_API_TOKEN` | Segredo aleatório, igual no backend e no frontend. Gere com `openssl rand -hex 32`. |
-| `PREMIUM_SOURCE_KEY` | Outro segredo aleatório de 32 bytes em hexadecimal. Preserve o mesmo valor entre implantações. |
+| `DATABASE_URL` | URL PostgreSQL. Na hospedagem da demo, use a conexão direta do Neon com TLS. |
+| `FRONTEND_URL` | Origem do frontend, por exemplo `http://localhost:3000` no ambiente local. Use HTTPS em produção. |
+| `GEMINI_API_KEY` | Chave disponível só na API. Na demo pública, use um projeto Gemini sem faturamento habilitado para se limitar à cota gratuita. |
+| `GEMINI_MODEL` | Modelo usado na análise. O padrão é `gemini-3.5-flash-lite`. |
+| `INTERNAL_API_TOKEN` | Mesmo segredo no backend e no Next.js. Obrigatório em produção e no modo demo. |
+| `PREMIUM_SOURCE_KEY` | Chave de 32 bytes em hexadecimal para criptografar o rascunho. Preserve o valor entre implantações. |
+| `PORTFOLIO_DEMO` | Defina `true` para aceitar o PDF fictício e ativar o checkout simulado. Use o mesmo modo no frontend. |
+| `DEMO_DAILY_GEMINI_LIMIT` | Cota persistente da demo. O padrão é 20 chamadas por dia. |
 
-O modo `PORTFOLIO_DEMO=true` aceita somente o PDF fictício oferecido na interface. A análise é feita pelo Gemini e as dicas adicionais são geradas após a confirmação local do checkout. Use um banco separado das instalações com pagamentos reais. Nesse modo, deixe as credenciais `MP_*` vazias. O checkout vincula os créditos fictícios à sessão e não solicita dados bancários.
+### Pagamentos e dados
 
-O limite persistente padrão é de 20 chamadas ao Gemini por dia. A prévia e a geração premium usam uma chamada cada. O contador diário segue o fuso da cota do Google. Os limites do próprio projeto Gemini ainda se aplicam. Relatórios ficam acessíveis por 24 horas e a limpeza ocorre enquanto a API está ativa ou quando o Render volta a iniciá-la.
+**Demonstração** · As credenciais do Mercado Pago ficam vazias. Os pedidos simulados pertencem à sessão, e reconfirmar um pedido aprovado não duplica créditos. A prévia e as dicas adicionais consomem uma chamada ao Gemini cada. A cota do provedor também se aplica.
 
-Ao testar após um período ocioso, espere cerca de um minuto pela retomada da API. No Render, mantenha o plano **Free** e confira se o workspace está sem meio de pagamento para que a plataforma suspenda o serviço ao exceder os limites em vez de faturar excedentes. Não use verificações externas periódicas apenas para manter a instância ativa.
+**Mercado Pago Checkout Pro** · Use `PORTFOLIO_DEMO=false`. Preencha `MP_ACCESS_TOKEN`, `MP_WEBHOOK_SECRET`, `MP_WEBHOOK_URL` e `FRONTEND_URL` com as configurações do seu ambiente. Configure `MP_ENVIRONMENT=sandbox` para testes e `MP_COLLECTOR_ID` para produção. O webhook valida a assinatura, consulta o provedor e confere o pedido, o valor, a moeda e o recebedor quando configurado. Um estorno integral reverte os créditos do pedido uma única vez. Antes de atualizar uma instalação anterior, reconcilie pedidos que ainda estejam abertos no checkout antigo. [Contas de teste do Checkout Pro](https://www.mercadopago.com.br/developers/pt/docs/checkout-pro-preferences/test-accounts)
 
-[Render Free](https://render.com/docs/free) · [Planos do Neon](https://neon.com/pricing) · [Preços e cotas do Gemini](https://ai.google.dev/gemini-api/docs/pricing) · [Termos do Gemini](https://ai.google.dev/gemini-api/terms#unpaid-services).
+**Retenção** · Identificadores em formatos comuns de e-mail, CPF e telefone são mascarados antes do envio ao Gemini. A API criptografa o rascunho com AES-256-GCM e o remove após gerar o relatório completo ou quando a análise expira. O relatório fica disponível por até 24 horas. A limpeza de análises expiradas roda na inicialização e periodicamente enquanto a API está ativa. Saldos e registros de pagamento são mantidos.
+
+### Verificações
+
+```bash
+npm test
+npm run prisma:validate
+```
+
+Para incluir a integração, aplique as migrações em um PostgreSQL separado, passando a URL desse banco em `DATABASE_URL` ao rodar `npm run prisma:deploy`. Depois forneça a mesma URL em `TEST_DATABASE_URL` ao rodar `npm test`. Use `npm run list-models` para conferir os modelos disponíveis para a chave configurada.
+
+## Publicação
+
+A API da demo roda no **Railway** com PostgreSQL no **Neon** e frontend na **Vercel**.
+
+1. Vincule o serviço no Railway à branch `main` e configure as variáveis de produção. Use `NODE_ENV=production` e mantenha as credenciais do Mercado Pago vazias no modo demo.
+2. Configure `npm run prisma:deploy` como comando de pré-deploy, `npm start` como comando de início e `/health` como health check.
+3. Aponte `FRONTEND_URL` para a origem HTTPS da Vercel. No frontend, ajuste `BACKEND_URL` para a URL pública do Railway, ative o modo demo e use o mesmo segredo de integração.
+4. Confira o health check e percorra o fluxo pelo site público.
+
+Ajuste `EVALUATIONS_PER_MINUTE` e `MAX_CONCURRENT_EVALUATIONS` conforme a capacidade da API. O limite por IP pode ser compartilhado por vários usuários quando o tráfego chega pelo Next.js. Deixe `ADMIN_TOKEN` vazio para desativar as rotas administrativas na demo.
+
+O [blueprint do Render](render.yaml) permanece disponível para quem quiser hospedar a API no Render. Use um banco dedicado à demo ao operar também uma instalação com pagamentos reais.
+
+[Pré-deploy no Railway](https://docs.railway.com/deployments/pre-deploy-command) · [Conexão PostgreSQL no Neon](https://neon.com/docs/connect/connect-intro) · [Preços e cotas do Gemini](https://ai.google.dev/gemini-api/docs/pricing)
